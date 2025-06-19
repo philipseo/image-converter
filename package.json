@@ -1,10 +1,6 @@
 {
   "name": "@philipseo/image-converter",
-  "version": "0.0.1",
-  "engines": {
-    "node": "22.x",
-    "pnpm": "10.x"
-  },
+  "version": "0.0.2",
   "description": "A tool to convert image files.",
   "author": "philipseo <hbnb7894@gmail.com>",
   "license": "MIT",

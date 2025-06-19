@@ -1,82 +1,168 @@
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::fs::File;
+use std::io;
 use clap::Parser;
-use image::{DynamicImage, ImageFormat};
-use walkdir::WalkDir;
+use image::{ColorType, DynamicImage, ImageEncoder, ImageReader};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{PngEncoder, CompressionType, FilterType};
+use webp::Encoder;
 
+// 지원되는 포맷 상수 정의
+const SUPPORTED_FORMATS: [&str; 3] = ["webp", "jpg", "png"];
+const SUPPORTED_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+
+/// CLI arguments
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Args {
-  #[arg(short, long, value_name = "PATH")]
-  path: Option<PathBuf>,
+    /// Input file or directory
+    #[arg(short, long, value_name = "PATH")]
+    path: Option<PathBuf>,
 
-  #[arg(short, long, default_value = "webp" )]
-  format: String,
+    /// Output format (webp, jpg, png)
+    #[arg(short, long, default_value = "webp")]
+    format: String,
+
+    /// Quality (0–100), default: 80
+    #[arg(short, long, default_value = "80")]
+    quality: u8,
+
+    /// Recursively scan subdirectories
+    #[arg(short, long)]
+    recursive: bool,
 }
 
-// Save an image to a file
-fn save_image(img: &DynamicImage, path: &Path, target_format: &str) -> Result<(), String> {
-  let format = match target_format {
-    "png" => ImageFormat::Png,
-    "jpg" | "jpeg" => ImageFormat::Jpeg,
-    "webp" => ImageFormat::WebP,
-    _ => return Err(format!("Unsupported format: {}", target_format)),
-  };
+// 커스텀 에러 타입 정의
+type Result<T> = std::result::Result<T, ImageError>;
 
-  let mut file = File::create(path).map_err(|error| format!("Create error: {}", error))?;
-  img.write_to(&mut file, format)
-    .map_err(|error| format!("Write error: {}", error))?;
-
-  Ok(())
+#[derive(Debug)]
+enum ImageError {
+    IoError(io::Error),
+    ImageError(image::ImageError),
+    UnsupportedFormat(String),
 }
 
-// Process a single file
-fn process_file(path: &Path, target_format: &str) {
-  let format = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-
-  if format == target_format {
-    // Skip if the file is already in the target format
-    return;
-  }
-
-  let supported = ["jpg", "jpeg", "png"];
-  // Skip if the file is not supported
-  if !supported.contains(&format.as_str()) {
-    return;
-  }
-
-  match image::open(path) {
-    Ok(img) => {
-      let new_path = path.with_extension(target_format);
-      
-      if let Err(e) = save_image(&img, &new_path, target_format) {
-        eprintln!("Failed to save image: {}", e);
-      } else {
-        println!("Saved image: {}", new_path.display());
-      }
+impl From<io::Error> for ImageError {
+    fn from(err: io::Error) -> Self {
+        ImageError::IoError(err)
     }
-    Err(e) => {
-      eprintln!("Failed to open image: {}", e);
+}
+
+impl From<image::ImageError> for ImageError {
+    fn from(err: image::ImageError) -> Self {
+        ImageError::ImageError(err)
     }
-  }
+}
+
+impl std::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageError::IoError(e) => write!(f, "IO error: {}", e),
+            ImageError::ImageError(e) => write!(f, "Image error: {}", e),
+            ImageError::UnsupportedFormat(format) => write!(f, "Unsupported format: {}", format),
+        }
+    }
 }
 
 fn main() {
-  let args = Args::parse();
-  let target_format = args.format;
-  let path = args.path.unwrap_or_else(|| std::env::current_dir().unwrap());
+    let args = Args::parse();
+    let path = args.path.unwrap_or_else(|| std::env::current_dir().unwrap());
+    let target_format = args.format.to_lowercase();
+    
+    // 지원되지 않는 포맷 검사
+    if !SUPPORTED_FORMATS.contains(&target_format.as_str()) {
+        eprintln!("❌ Unsupported format: {}. Supported formats: {:?}", target_format, SUPPORTED_FORMATS);
+        return;
+    }
 
-  // If path is a file, process it
-  if path.is_file() {
-    process_file(&path, &target_format);
-  } else if path.is_dir() {
-    for entry in WalkDir::new(&path)
-      .into_iter()
-      .filter_map(Result::ok)
-      .filter(|entry| entry.file_type().is_file()) {
-        process_file(&entry.path(), &target_format);
-      }
-  } else {
-    eprintln!("Path is not a file or directory");
-  }
+    if path.is_file() {
+        if let Err(e) = process_file(&path, &target_format, args.quality) {
+            eprintln!("❌ Error processing file {:?}: {}", path, e);
+        }
+    } else if path.is_dir() {
+        walk_directory(&path, &target_format, args.quality, args.recursive);
+    } else {
+        eprintln!("❌ Invalid path: {:?}", path);
+    }
+}
+
+fn walk_directory(dir: &Path, target_format: &str, quality: u8, recursive: bool) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("❌ Failed to read directory {:?}: {}", dir, e);
+            return;
+        }
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && recursive {
+            walk_directory(&path, target_format, quality, recursive);
+        } else if path.is_file() {
+            if let Err(e) = process_file(&path, target_format, quality) {
+                eprintln!("❌ Failed to process {:?}: {}", path, e);
+            }
+        }
+    }
+}
+
+fn process_file(path: &Path, target_format: &str, quality: u8) -> Result<()> {
+    let ext = path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // Skip unsupported files
+    if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(());
+    }
+
+    // Normalize jpeg → jpg
+    let normalized_target = if target_format == "jpeg" { "jpg" } else { target_format };
+
+    // Skip if already in target format
+    if ext == normalized_target {
+        return Ok(());
+    }
+
+    // Load and convert image
+    let img = ImageReader::open(path)?.decode()?;
+    let new_path = path.with_extension(target_format);
+    
+    save_image(&img, &new_path, target_format, quality)?;
+    println!("✅ Converted: {:?}", new_path);
+    
+    Ok(())
+}
+
+fn save_image(img: &DynamicImage, path: &Path, format: &str, quality: u8) -> Result<()> {
+    match format {
+        "webp" => {
+            let rgba = img.to_rgba8();
+            let encoder = Encoder::from_rgba(&rgba, rgba.width(), rgba.height());
+            let webp_data = encoder.encode(quality as f32);
+            std::fs::write(path, &*webp_data).map_err(|e| ImageError::IoError(e))
+        }
+        "jpg" | "jpeg" => {
+            let file = File::create(path)?;
+            let mut encoder = JpegEncoder::new_with_quality(file, quality);
+            encoder.encode_image(img).map_err(ImageError::ImageError)
+        }
+        "png" => {
+            let file = File::create(path)?;
+            let compression = match quality {
+                0..=30 => CompressionType::Fast,
+                31..=80 => CompressionType::Default,
+                _ => CompressionType::Best,
+            };
+            let encoder = PngEncoder::new_with_quality(file, compression, FilterType::Adaptive);
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            encoder
+                .write_image(&rgba, width, height, ColorType::Rgba8.into())
+                .map_err(ImageError::ImageError)
+        }
+        _ => Err(ImageError::UnsupportedFormat(format.to_string())),
+    }
 }

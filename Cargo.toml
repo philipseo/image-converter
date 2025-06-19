@@ -1,9 +1,9 @@
 [package]
 name = "image-converter"
-version = "0.0.0"
+version = "0.0.2"
 edition = "2024"
 
 [dependencies]
 image = "0.25"
+webp = "0.3"
 clap = {version = "4", features = ["derive"]}
-walkdir = "2"
