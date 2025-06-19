@@ -1,0 +1,37 @@
+{
+  "name": "@philipseo/image-converter",
+  "version": "0.0.1",
+  "engines": {
+    "node": "22.x",
+    "pnpm": "10.x"
+  },
+  "description": "A tool to convert image files.",
+  "author": "philipseo <hbnb7894@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/philipseo/image-converter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/philipseo/image-converter/issues",
+    "email": "hbnb7894@gmail.com"
+  },
+  "homepage": "https://github.com/philipseo/image-converter#readme",
+  "keywords": [
+    "image-converter"
+  ],
+  "files": [
+    "bin"
+  ],
+  "bin": {
+    "image-converter": "./bin/image-converter"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "cargo build",
+    "build:release": "cargo build --release && cp ./target/release/image-converter ./bin",
+    "release": "pnpm build:release && pnpm publish --no-git-checks"
+  }
+}
