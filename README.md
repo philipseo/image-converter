@@ -13,7 +13,7 @@ npx @philipseo/image-converter
 | Option            | Description                              | Example                         |
 | ----------------- | ---------------------------------------- | ------------------------------- |
 | `-h, --help`      | Show usage information                   |                                 |
-| `-v, --version`   | Show version information                 |                                 |
+| `-V, --version`   | Show version information                 |                                 |
 | `-p, --path`      | Target file or directory (default: `./`) | `-p ./images` or `-p ./cat.jpg` |
 | `-f, --format`    | Target extension (default: `webp`)       | `-f png`                        |
 | `-q, --quality`   | Target quality (default: `80`)           | `-q 90`                         |
