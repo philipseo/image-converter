@@ -1,10 +1,11 @@
 use clap::Parser;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, DynamicImage, ImageEncoder, ImageReader};
-use std::fs::{self, File};
-use std::io;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use webp::Encoder;
 
 // 지원되는 포맷 상수 정의
@@ -23,7 +24,7 @@ struct Args {
     format: String,
 
     /// Quality (0–100)
-    #[arg(short, long, default_value = "80")]
+    #[arg(short, long, default_value_t = 80, value_parser = clap::value_parser!(u8).range(0..=100))]
     quality: u8,
 
     /// Recursively scan subdirectories
@@ -38,6 +39,7 @@ type Result<T> = std::result::Result<T, ImageError>;
 enum ImageError {
     IoError(io::Error),
     ImageError(image::ImageError),
+    EncodeError(String),
     UnsupportedFormat(String),
 }
 
@@ -53,17 +55,24 @@ impl From<image::ImageError> for ImageError {
     }
 }
 
+impl From<image::error::UnsupportedError> for ImageError {
+    fn from(err: image::error::UnsupportedError) -> Self {
+        ImageError::ImageError(image::ImageError::Unsupported(err))
+    }
+}
+
 impl std::fmt::Display for ImageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ImageError::IoError(e) => write!(f, "IO error: {}", e),
             ImageError::ImageError(e) => write!(f, "Image error: {}", e),
+            ImageError::EncodeError(e) => write!(f, "Encode error: {}", e),
             ImageError::UnsupportedFormat(format) => write!(f, "Unsupported format: {}", format),
         }
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args = Args::parse();
     let path = args
         .path
@@ -79,37 +88,78 @@ fn main() {
             "❌ Unsupported format: {}. Supported formats: {:?}",
             target_format, SUPPORTED_FORMATS
         );
-        return;
+        return ExitCode::FAILURE;
     }
 
-    if path.is_file() {
-        if let Err(e) = process_file(&path, &target_format, args.quality) {
-            eprintln!("❌ Error processing file {:?}: {}", path, e);
-        }
+    let failures = if path.is_file() {
+        convert_file(&path, &target_format, args.quality)
     } else if path.is_dir() {
-        walk_directory(&path, &target_format, args.quality, args.recursive);
+        walk_directory(&path, &target_format, args.quality, args.recursive)
     } else {
         eprintln!("❌ Invalid path: {:?}", path);
+        1
+    };
+
+    if failures == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
-fn walk_directory(dir: &Path, target_format: &str, quality: u8, recursive: bool) {
+fn walk_directory(dir: &Path, target_format: &str, quality: u8, recursive: bool) -> usize {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("❌ Failed to read directory {:?}: {}", dir, e);
-            return;
+            return 1;
         }
     };
 
-    for entry in entries.flatten() {
+    let mut failures = 0;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("❌ Failed to read an entry in {:?}: {}", dir, e);
+                failures += 1;
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.is_dir() && recursive {
-            walk_directory(&path, target_format, quality, recursive);
-        } else if path.is_file()
-            && let Err(e) = process_file(&path, target_format, quality)
-        {
+
+        // `entry.file_type()`은 링크를 따라가지 않아, 디렉터리 링크로 같은 파일을 다시 돌지 않는다
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                eprintln!("❌ Failed to read file type of {:?}: {}", path, e);
+                failures += 1;
+                continue;
+            }
+        };
+
+        if file_type.is_dir() {
+            if recursive {
+                failures += walk_directory(&path, target_format, quality, recursive);
+            }
+            continue;
+        }
+
+        if path.is_file() {
+            failures += convert_file(&path, target_format, quality);
+        }
+    }
+
+    failures
+}
+
+fn convert_file(path: &Path, target_format: &str, quality: u8) -> usize {
+    match process_file(path, target_format, quality) {
+        Ok(()) => 0,
+        Err(e) => {
             eprintln!("❌ Failed to process {:?}: {}", path, e);
+            1
         }
     }
 }
@@ -133,43 +183,103 @@ fn process_file(path: &Path, target_format: &str, quality: u8) -> Result<()> {
         return Ok(());
     }
 
-    // Load and convert image
-    let img = ImageReader::open(path)?.decode()?;
     let new_path = path.with_extension(target_format);
 
-    save_image(&img, &new_path, target_format, quality)?;
-    println!("✅ Converted: {:?}", new_path);
+    // 다시 실행할 때 디코딩을 아끼려는 확인이고, 덮어쓰기는 `write_new_file`이 막는다
+    if new_path.exists() {
+        println!("⏭️ Skipped (output exists): {:?}", new_path);
+        return Ok(());
+    }
+
+    let (img, icc_profile) = decode_image(path)?;
+    let data = encode_to_bytes(&img, icc_profile, target_format, quality)?;
+
+    if write_new_file(&new_path, &data)? {
+        println!("✅ Converted: {:?}", new_path);
+    } else {
+        println!("⏭️ Skipped (output exists): {:?}", new_path);
+    }
 
     Ok(())
 }
 
-fn save_image(img: &DynamicImage, path: &Path, format: &str, quality: u8) -> Result<()> {
+fn decode_image(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+    let mut decoder = ImageReader::open(path)?.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let icc_profile = decoder.icc_profile()?;
+
+    // `ImageReader::decode`가 하던 출력 버퍼 크기 제한을 그대로 건다
+    let mut limits = Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+
+    Ok((img, icc_profile))
+}
+
+fn encode_to_bytes(
+    img: &DynamicImage,
+    icc_profile: Option<Vec<u8>>,
+    format: &str,
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+
     match format {
         "webp" => {
             let rgba = img.to_rgba8();
             let encoder = Encoder::from_rgba(&rgba, rgba.width(), rgba.height());
-            let webp_data = encoder.encode(quality as f32);
-            std::fs::write(path, &*webp_data).map_err(ImageError::IoError)
+            let webp_data = encoder
+                .encode_simple(false, quality as f32)
+                .map_err(|e| ImageError::EncodeError(format!("{:?}", e)))?;
+            data.extend_from_slice(&webp_data);
         }
         "jpg" => {
-            let file = File::create(path)?;
-            let mut encoder = JpegEncoder::new_with_quality(file, quality);
-            encoder.encode_image(img).map_err(ImageError::ImageError)
+            let mut encoder = JpegEncoder::new_with_quality(&mut data, quality);
+            if let Some(icc_profile) = icc_profile {
+                encoder.set_icc_profile(icc_profile)?;
+            }
+            encoder.encode_image(img)?;
         }
         "png" => {
-            let file = File::create(path)?;
             let compression = match quality {
                 0..=30 => CompressionType::Fast,
                 31..=80 => CompressionType::Default,
                 _ => CompressionType::Best,
             };
-            let encoder = PngEncoder::new_with_quality(file, compression, FilterType::Adaptive);
-            let rgba = img.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            encoder
-                .write_image(&rgba, width, height, ColorType::Rgba8.into())
-                .map_err(ImageError::ImageError)
+            let mut encoder =
+                PngEncoder::new_with_quality(&mut data, compression, FilterType::Adaptive);
+            if let Some(icc_profile) = icc_profile {
+                encoder.set_icc_profile(icc_profile)?;
+            }
+            encoder.write_image(
+                img.as_bytes(),
+                img.width(),
+                img.height(),
+                img.color().into(),
+            )?;
         }
-        _ => Err(ImageError::UnsupportedFormat(format.to_string())),
+        _ => return Err(ImageError::UnsupportedFormat(format.to_string())),
     }
+
+    Ok(data)
+}
+
+/// 파일이 이미 있으면 쓰지 않고 `false`를 돌려준다
+fn write_new_file(path: &Path, data: &[u8]) -> Result<bool> {
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+
+    if let Err(e) = file.write_all(data) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
+
+    Ok(true)
 }
