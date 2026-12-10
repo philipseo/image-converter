@@ -10,6 +10,8 @@ npx @philipseo/image-converter ./images
 
 Without a path, it converts the images in the current directory. Existing outputs are never overwritten, and the run ends with a summary of converted, skipped and failed files.
 
+With `-o` and `-r`, outputs keep the subdirectory layout of the input, e.g. `images/sub/a.jpg` becomes `out/sub/a.webp`.
+
 ## Options
 
 | Option            | Description                                                          | Example                         |
@@ -21,4 +23,4 @@ Without a path, it converts the images in the current directory. Existing output
 | `-f, --format`    | Target extension (default: `webp`)                                   | `-f png`                        |
 | `-q, --quality`   | Target quality, 0–100 (default: `80`)                                | `-q 90`                         |
 | `-r, --recursive` | Process subdirectories recursively                                   | `-r`                            |
-| `-j, --jobs`      | Number of images to convert at once (default: number of CPUs)        | `-j 2`                          |
+| `-j, --jobs`      | Number of images to convert at once (default: number of CPUs, up to 4) | `-j 2`                          |

@@ -15,6 +15,9 @@ use webp::Encoder;
 // 지원되는 포맷 상수 정의
 const SUPPORTED_FORMATS: [&str; 3] = ["webp", "jpg", "png"];
 
+// 큰 사진은 작업자마다 수백 MB를 써서, CPU가 많아도 기본 동시 작업 수는 4로 제한한다
+const DEFAULT_MAX_JOBS: usize = 4;
+
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Args {
@@ -42,7 +45,7 @@ struct Args {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Number of images to convert at once (default: number of CPUs)
+    /// Number of images to convert at once (default: number of CPUs, up to 4)
     #[arg(short, long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     jobs: Option<u16>,
 }
@@ -133,7 +136,17 @@ fn main() -> ExitCode {
         sources.push(input.clone());
         input.parent().unwrap_or(Path::new(""))
     } else if input.is_dir() {
-        collect_files(&input, args.recursive, &mut sources, &summary);
+        let out_dir = args
+            .out_dir
+            .as_deref()
+            .and_then(|dir| fs::canonicalize(dir).ok());
+        collect_files(
+            &input,
+            args.recursive,
+            out_dir.as_deref(),
+            &mut sources,
+            &summary,
+        );
         input.as_path()
     } else {
         eprintln!("❌ Invalid path: {:?}", input);
@@ -149,7 +162,9 @@ fn main() -> ExitCode {
     );
     let workers = match args.jobs {
         Some(jobs) => usize::from(jobs),
-        None => thread::available_parallelism().map_or(1, |n| n.get()),
+        None => thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(DEFAULT_MAX_JOBS),
     };
     run_jobs(&jobs, workers, &target_format, args.quality, &summary);
 
@@ -168,7 +183,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn collect_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>, summary: &Summary) {
+fn collect_files(
+    dir: &Path,
+    recursive: bool,
+    out_dir: Option<&Path>,
+    files: &mut Vec<PathBuf>,
+    summary: &Summary,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
@@ -200,8 +221,12 @@ fn collect_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>, summary:
         };
 
         if file_type.is_dir() {
-            if recursive {
-                collect_files(&path, recursive, files, summary);
+            // 결과 폴더가 입력 안에 있으면 지난 결과를 다시 입력으로 모으지 않는다
+            let is_out_dir =
+                out_dir.is_some_and(|out_dir| fs::canonicalize(&path).is_ok_and(|p| p == out_dir));
+
+            if recursive && !is_out_dir {
+                collect_files(&path, recursive, out_dir, files, summary);
             }
             continue;
         }
@@ -222,7 +247,8 @@ fn plan_jobs(
     // 정렬해 두어야 결과 이름이 겹칠 때 어느 입력이 남는지가 실행마다 같다
     sources.sort();
 
-    let mut claimed: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut claimed_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut claimed_dirs: HashMap<String, PathBuf> = HashMap::new();
     let mut jobs = Vec::new();
 
     for source in sources {
@@ -234,14 +260,30 @@ fn plan_jobs(
         }
 
         let output = output_path(&source, root, out_dir, target_format);
+        let key = path_key(&output);
+        let parent_keys: Vec<String> = output.ancestors().skip(1).map(path_key).collect();
 
-        if let Some(first) = claimed.get(&output) {
-            println!("⏭️ Skipped (same output as {:?}): {:?}", first, source);
+        // `a.webp` 결과와 `a.webp/b.webp` 결과처럼 파일 경로가 다른 결과의 폴더 경로와 겹쳐도 충돌이다
+        let conflict = claimed_files
+            .get(&key)
+            .or_else(|| claimed_dirs.get(&key))
+            .or_else(|| parent_keys.iter().find_map(|k| claimed_files.get(k)));
+
+        if let Some(first) = conflict {
+            println!(
+                "⏭️ Skipped (output conflicts with {:?}): {:?}",
+                first, source
+            );
             summary.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 
-        claimed.insert(output.clone(), source.clone());
+        claimed_files.insert(key, source.clone());
+        for parent_key in parent_keys {
+            claimed_dirs
+                .entry(parent_key)
+                .or_insert_with(|| source.clone());
+        }
         jobs.push(Job {
             source,
             source_format,
@@ -250,6 +292,11 @@ fn plan_jobs(
     }
 
     jobs
+}
+
+// macOS·Windows 기본 파일 시스템은 대소문자만 다른 이름을 같은 파일로 본다
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 fn source_format_of(path: &Path) -> Option<&'static str> {
