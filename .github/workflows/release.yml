@@ -159,3 +159,21 @@ jobs:
           content: |
             ## 📦 ${{ env.PACKAGE }} v${{ needs.build.outputs.version }} released
             [npm](<https://www.npmjs.com/package/${{ env.PACKAGE }}/v/${{ needs.build.outputs.version }}>) · [Release notes](<${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ needs.build.outputs.version }}>)
+
+  publish-dry-run:
+    needs: build
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ runner.temp }}/package
+
+      - name: Publish (dry run)
+        uses: philipseo/actions/actions/npm-publish-once@be96ee2c58e10a1423d40cca4503ed5637e6997f # feat/rust-npm-package
+        with:
+          tarball: ${{ runner.temp }}/package/${{ needs.build.outputs.tarball }}
+          dry-run: 'true'
