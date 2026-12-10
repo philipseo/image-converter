@@ -3,22 +3,35 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use webp::Encoder;
 
 // 지원되는 포맷 상수 정의
 const SUPPORTED_FORMATS: [&str; 3] = ["webp", "jpg", "png"];
-const SUPPORTED_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+
+// 큰 사진은 작업자마다 수백 MB를 써서, CPU가 많아도 기본 동시 작업 수는 4로 제한한다
+const DEFAULT_MAX_JOBS: usize = 4;
 
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Args {
-    /// Input file or directory
+    /// Input file or directory (default: current directory)
+    #[arg(value_name = "PATH", conflicts_with = "path")]
+    input: Option<PathBuf>,
+
+    /// Same as the positional PATH
     #[arg(short, long, value_name = "PATH")]
     path: Option<PathBuf>,
+
+    /// Write outputs here instead of next to each input. Keeps subdirectories with -r
+    #[arg(short, long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
 
     /// Output format (webp, jpg, png). jpeg is accepted as jpg
     #[arg(short, long, default_value = "webp")]
@@ -31,6 +44,10 @@ struct Args {
     /// Recursively scan subdirectories
     #[arg(short, long)]
     recursive: bool,
+
+    /// Number of images to convert at once (default: number of CPUs, up to 4)
+    #[arg(short, long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+    jobs: Option<u16>,
 }
 
 // 커스텀 에러 타입 정의
@@ -73,9 +90,22 @@ impl std::fmt::Display for ImageError {
     }
 }
 
+struct Job {
+    source: PathBuf,
+    source_format: &'static str,
+    output: PathBuf,
+}
+
+#[derive(Default)]
+struct Summary {
+    converted: AtomicUsize,
+    skipped: AtomicUsize,
+    failed: AtomicUsize,
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
-    let path = match args.path {
+    let input = match args.input.or(args.path) {
         Some(path) => path,
         None => match std::env::current_dir() {
             Ok(dir) => dir,
@@ -99,39 +129,82 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let failures = if path.is_file() {
-        convert_file(&path, &target_format, args.quality)
-    } else if path.is_dir() {
-        walk_directory(&path, &target_format, args.quality, args.recursive)
+    let summary = Summary::default();
+    let mut sources = Vec::new();
+
+    let root = if input.is_file() {
+        sources.push(input.clone());
+        input.parent().unwrap_or(Path::new(""))
+    } else if input.is_dir() {
+        let out_dir = args
+            .out_dir
+            .as_deref()
+            .and_then(|dir| fs::canonicalize(dir).ok());
+        collect_files(
+            &input,
+            args.recursive,
+            out_dir.as_deref(),
+            &mut sources,
+            &summary,
+        );
+        input.as_path()
     } else {
-        eprintln!("❌ Invalid path: {:?}", path);
-        1
+        eprintln!("❌ Invalid path: {:?}", input);
+        return ExitCode::FAILURE;
     };
 
-    if failures == 0 {
+    let jobs = plan_jobs(
+        sources,
+        root,
+        args.out_dir.as_deref(),
+        &target_format,
+        &summary,
+    );
+    let workers = match args.jobs {
+        Some(jobs) => usize::from(jobs),
+        None => thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(DEFAULT_MAX_JOBS),
+    };
+    run_jobs(&jobs, workers, &target_format, args.quality, &summary);
+
+    let failed = summary.failed.load(Ordering::Relaxed);
+    println!(
+        "Done: {} converted, {} skipped, {} failed",
+        summary.converted.load(Ordering::Relaxed),
+        summary.skipped.load(Ordering::Relaxed),
+        failed
+    );
+
+    if failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-fn walk_directory(dir: &Path, target_format: &str, quality: u8, recursive: bool) -> usize {
+fn collect_files(
+    dir: &Path,
+    recursive: bool,
+    out_dir: Option<&Path>,
+    files: &mut Vec<PathBuf>,
+    summary: &Summary,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("❌ Failed to read directory {:?}: {}", dir, e);
-            return 1;
+            summary.failed.fetch_add(1, Ordering::Relaxed);
+            return;
         }
     };
-
-    let mut failures = 0;
 
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
                 eprintln!("❌ Failed to read an entry in {:?}: {}", dir, e);
-                failures += 1;
+                summary.failed.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
         };
@@ -142,73 +215,169 @@ fn walk_directory(dir: &Path, target_format: &str, quality: u8, recursive: bool)
             Ok(file_type) => file_type,
             Err(e) => {
                 eprintln!("❌ Failed to read file type of {:?}: {}", path, e);
-                failures += 1;
+                summary.failed.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
         };
 
         if file_type.is_dir() {
-            if recursive {
-                failures += walk_directory(&path, target_format, quality, recursive);
+            // 결과 폴더가 입력 안에 있으면 지난 결과를 다시 입력으로 모으지 않는다
+            let is_out_dir =
+                out_dir.is_some_and(|out_dir| fs::canonicalize(&path).is_ok_and(|p| p == out_dir));
+
+            if recursive && !is_out_dir {
+                collect_files(&path, recursive, out_dir, files, summary);
             }
             continue;
         }
 
         if path.is_file() {
-            failures += convert_file(&path, target_format, quality);
+            files.push(path);
         }
     }
-
-    failures
 }
 
-fn convert_file(path: &Path, target_format: &str, quality: u8) -> usize {
-    match process_file(path, target_format, quality) {
-        Ok(()) => 0,
+fn plan_jobs(
+    mut sources: Vec<PathBuf>,
+    root: &Path,
+    out_dir: Option<&Path>,
+    target_format: &str,
+    summary: &Summary,
+) -> Vec<Job> {
+    // 정렬해 두어야 결과 이름이 겹칠 때 어느 입력이 남는지가 실행마다 같다
+    sources.sort();
+
+    let mut claimed_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut claimed_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut jobs = Vec::new();
+
+    for source in sources {
+        let Some(source_format) = source_format_of(&source) else {
+            continue;
+        };
+        if source_format == target_format {
+            continue;
+        }
+
+        let output = output_path(&source, root, out_dir, target_format);
+
+        // 이미 폴더인 결과 경로는 쓸 수 없으니, 그 아래 다른 결과를 막지 않도록 예약하지 않는다
+        if output.is_dir() {
+            println!("⏭️ Skipped (output exists): {:?}", output);
+            summary.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let key = path_key(&output);
+        let parent_keys: Vec<String> = output.ancestors().skip(1).map(path_key).collect();
+
+        // `a.webp` 결과와 `a.webp/b.webp` 결과처럼 파일 경로가 다른 결과의 폴더 경로와 겹쳐도 충돌이다
+        let conflict = claimed_files
+            .get(&key)
+            .or_else(|| claimed_dirs.get(&key))
+            .or_else(|| parent_keys.iter().find_map(|k| claimed_files.get(k)));
+
+        if let Some(first) = conflict {
+            println!(
+                "⏭️ Skipped (output conflicts with {:?}): {:?}",
+                first, source
+            );
+            summary.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        claimed_files.insert(key, source.clone());
+        for parent_key in parent_keys {
+            claimed_dirs
+                .entry(parent_key)
+                .or_insert_with(|| source.clone());
+        }
+        jobs.push(Job {
+            source,
+            source_format,
+            output,
+        });
+    }
+
+    jobs
+}
+
+// macOS·Windows 기본 파일 시스템은 대소문자만 다른 이름을 같은 파일로 본다
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn source_format_of(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+
+    match ext.as_str() {
+        "jpg" | "jpeg" => Some("jpg"),
+        "png" => Some("png"),
+        "webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+fn output_path(source: &Path, root: &Path, out_dir: Option<&Path>, target_format: &str) -> PathBuf {
+    let Some(out_dir) = out_dir else {
+        return source.with_extension(target_format);
+    };
+
+    let relative = match source.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(_) => Path::new(source.file_name().unwrap_or_default()),
+    };
+
+    out_dir.join(relative).with_extension(target_format)
+}
+
+fn run_jobs(jobs: &[Job], workers: usize, target_format: &str, quality: u8, summary: &Summary) {
+    let workers = workers.min(jobs.len());
+    let next = AtomicUsize::new(0);
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    record(job, convert(job, target_format, quality), summary);
+                }
+            });
+        }
+    });
+}
+
+fn record(job: &Job, result: Result<bool>, summary: &Summary) {
+    match result {
+        Ok(true) => {
+            println!("✅ Converted: {:?}", job.output);
+            summary.converted.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(false) => {
+            println!("⏭️ Skipped (output exists): {:?}", job.output);
+            summary.skipped.fetch_add(1, Ordering::Relaxed);
+        }
         Err(e) => {
-            eprintln!("❌ Failed to process {:?}: {}", path, e);
-            1
+            eprintln!("❌ Failed to process {:?}: {}", job.source, e);
+            summary.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn process_file(path: &Path, target_format: &str, quality: u8) -> Result<()> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    // Skip unsupported files
-    if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
-        return Ok(());
-    }
-
-    let source_format = if ext == "jpeg" { "jpg" } else { ext.as_str() };
-
-    // Skip if already in target format
-    if source_format == target_format {
-        return Ok(());
-    }
-
-    let new_path = path.with_extension(target_format);
-
+/// 결과 파일이 이미 있으면 변환하지 않고 `false`를 돌려준다
+fn convert(job: &Job, target_format: &str, quality: u8) -> Result<bool> {
     // 다시 실행할 때 디코딩을 아끼려는 확인이고, 덮어쓰기는 `write_new_file`이 막는다
-    if new_path.exists() {
-        println!("⏭️ Skipped (output exists): {:?}", new_path);
-        return Ok(());
+    if job.output.exists() {
+        return Ok(false);
     }
 
-    let (img, icc_profile) = decode_image(path, source_format)?;
+    let (img, icc_profile) = decode_image(&job.source, job.source_format)?;
     let data = encode_to_bytes(&img, icc_profile, target_format, quality)?;
 
-    if write_new_file(&new_path, &data)? {
-        println!("✅ Converted: {:?}", new_path);
-    } else {
-        println!("⏭️ Skipped (output exists): {:?}", new_path);
+    if let Some(parent) = job.output.parent() {
+        fs::create_dir_all(parent)?;
     }
 
-    Ok(())
+    write_new_file(&job.output, &data)
 }
 
 fn decode_image(path: &Path, source_format: &str) -> Result<(DynamicImage, Option<Vec<u8>>)> {
