@@ -1,6 +1,6 @@
 {
   "name": "@philipseo/image-converter",
-  "version": "0.0.2",
+  "version": "0.1.0",
   "description": "A tool to convert image files.",
   "author": "philipseo <hbnb7894@gmail.com>",
   "license": "MIT",
@@ -20,14 +20,12 @@
     "bin"
   ],
   "bin": {
-    "image-converter": "./bin/image-converter"
+    "image-converter": "bin/image-converter.js"
+  },
+  "engines": {
+    "node": ">=18"
   },
   "publishConfig": {
     "access": "public"
-  },
-  "scripts": {
-    "build": "cargo build",
-    "build:release": "cargo build --release && cp ./target/release/image-converter ./bin",
-    "release": "pnpm build:release && pnpm publish --no-git-checks"
   }
 }
