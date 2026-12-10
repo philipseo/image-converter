@@ -1,6 +1,7 @@
 use clap::Parser;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -74,9 +75,16 @@ impl std::fmt::Display for ImageError {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let path = args
-        .path
-        .unwrap_or_else(|| std::env::current_dir().unwrap());
+    let path = match args.path {
+        Some(path) => path,
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("❌ Failed to read the current directory: {}", e);
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let target_format = match args.format.to_lowercase().as_str() {
         "jpeg" => "jpg".to_string(),
         format => format.to_string(),
@@ -191,7 +199,7 @@ fn process_file(path: &Path, target_format: &str, quality: u8) -> Result<()> {
         return Ok(());
     }
 
-    let (img, icc_profile) = decode_image(path)?;
+    let (img, icc_profile) = decode_image(path, source_format)?;
     let data = encode_to_bytes(&img, icc_profile, target_format, quality)?;
 
     if write_new_file(&new_path, &data)? {
@@ -203,10 +211,16 @@ fn process_file(path: &Path, target_format: &str, quality: u8) -> Result<()> {
     Ok(())
 }
 
-fn decode_image(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+fn decode_image(path: &Path, source_format: &str) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     let mut decoder = ImageReader::open(path)?.into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let icc_profile = decoder.icc_profile()?;
+
+    // webp 디코더는 메타데이터 청크를 파일 길이와 대조하지 않고 선언된 크기(최대 4 GiB)만큼 먼저 할당한다
+    let reads_metadata = source_format != "webp";
+    let (orientation, icc_profile) = if reads_metadata {
+        (decoder.orientation()?, decoder.icc_profile()?)
+    } else {
+        (Orientation::NoTransforms, None)
+    };
 
     // `ImageReader::decode`가 하던 출력 버퍼 크기 제한을 그대로 건다
     let mut limits = Limits::default();
@@ -238,7 +252,7 @@ fn encode_to_bytes(
         }
         "jpg" => {
             let mut encoder = JpegEncoder::new_with_quality(&mut data, quality);
-            if let Some(icc_profile) = icc_profile {
+            if let Some(icc_profile) = matching_icc_profile(icc_profile, b"RGB ") {
                 encoder.set_icc_profile(icc_profile)?;
             }
             encoder.encode_image(img)?;
@@ -251,7 +265,12 @@ fn encode_to_bytes(
             };
             let mut encoder =
                 PngEncoder::new_with_quality(&mut data, compression, FilterType::Adaptive);
-            if let Some(icc_profile) = icc_profile {
+            let color_space = if img.color().has_color() {
+                b"RGB "
+            } else {
+                b"GRAY"
+            };
+            if let Some(icc_profile) = matching_icc_profile(icc_profile, color_space) {
                 encoder.set_icc_profile(icc_profile)?;
             }
             encoder.write_image(
@@ -267,6 +286,12 @@ fn encode_to_bytes(
     Ok(data)
 }
 
+// CMYK JPEG는 픽셀이 RGB로 디코딩돼도 CMYK 프로필이 남아, 그대로 붙이면 뷰어가 색을 잘못 해석한다
+fn matching_icc_profile(icc_profile: Option<Vec<u8>>, color_space: &[u8; 4]) -> Option<Vec<u8>> {
+    // ICC 헤더 16~19바이트가 데이터 색 공간 서명이다
+    icc_profile.filter(|icc| icc.get(16..20) == Some(color_space.as_slice()))
+}
+
 /// 파일이 이미 있으면 쓰지 않고 `false`를 돌려준다
 fn write_new_file(path: &Path, data: &[u8]) -> Result<bool> {
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
@@ -275,10 +300,16 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<bool> {
         Err(e) => return Err(e.into()),
     };
 
-    if let Err(e) = file.write_all(data) {
+    if let Err(write_err) = file.write_all(data) {
         drop(file);
-        let _ = fs::remove_file(path);
-        return Err(e.into());
+        if let Err(remove_err) = fs::remove_file(path) {
+            let message = format!(
+                "{} (failed to remove the partial file, delete it before retrying: {})",
+                write_err, remove_err
+            );
+            return Err(io::Error::other(message).into());
+        }
+        return Err(write_err.into());
     }
 
     Ok(true)
