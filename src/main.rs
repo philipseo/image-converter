@@ -260,6 +260,14 @@ fn plan_jobs(
         }
 
         let output = output_path(&source, root, out_dir, target_format);
+
+        // 이미 폴더인 결과 경로는 쓸 수 없으니, 그 아래 다른 결과를 막지 않도록 예약하지 않는다
+        if output.is_dir() {
+            println!("⏭️ Skipped (output exists): {:?}", output);
+            summary.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
         let key = path_key(&output);
         let parent_keys: Vec<String> = output.ancestors().skip(1).map(path_key).collect();
 
