@@ -3,6 +3,10 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use libwebp_sys::{
+    WEBP_MUX_ABI_VERSION, WebPData, WebPFree, WebPMuxAssemble, WebPMuxCreateInternal,
+    WebPMuxDelete, WebPMuxError, WebPMuxSetChunk,
+};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -417,7 +421,11 @@ fn encode_to_bytes(
             let webp_data = encoder
                 .encode_simple(false, quality as f32)
                 .map_err(|e| ImageError::EncodeError(format!("{:?}", e)))?;
-            data.extend_from_slice(&webp_data);
+
+            match matching_icc_profile(icc_profile, b"RGB ") {
+                Some(icc_profile) => data = attach_webp_icc_profile(&webp_data, &icc_profile)?,
+                None => data.extend_from_slice(&webp_data),
+            }
         }
         "jpg" => {
             let mut encoder = JpegEncoder::new_with_quality(&mut data, quality);
@@ -459,6 +467,46 @@ fn encode_to_bytes(
 fn matching_icc_profile(icc_profile: Option<Vec<u8>>, color_space: &[u8; 4]) -> Option<Vec<u8>> {
     // ICC 헤더 16~19바이트가 데이터 색 공간 서명이다
     icc_profile.filter(|icc| icc.get(16..20) == Some(color_space.as_slice()))
+}
+
+// webp 크레이트의 인코더에는 ICC를 넣는 방법이 없어, libwebp mux로 ICCP 청크를 붙여 다시 조립한다
+fn attach_webp_icc_profile(webp_data: &[u8], icc_profile: &[u8]) -> Result<Vec<u8>> {
+    let image = WebPData {
+        bytes: webp_data.as_ptr(),
+        size: webp_data.len(),
+    };
+    let icc = WebPData {
+        bytes: icc_profile.as_ptr(),
+        size: icc_profile.len(),
+    };
+    let mut assembled = WebPData {
+        bytes: std::ptr::null(),
+        size: 0,
+    };
+
+    // SAFETY: mux는 복사하지 않고 두 입력 버퍼를 참조하므로(copy_data = 0) 버퍼보다 먼저 지우고,
+    // 조립 결과는 libwebp가 할당한 버퍼라 복사한 뒤 `WebPFree`로 돌려준다
+    unsafe {
+        let mux = WebPMuxCreateInternal(&image, 0, WEBP_MUX_ABI_VERSION as _);
+        if mux.is_null() {
+            return Err(ImageError::EncodeError("WebPMuxCreate failed".to_string()));
+        }
+
+        let mut status = WebPMuxSetChunk(mux, c"ICCP".as_ptr(), &icc, 0);
+        if status == WebPMuxError::WEBP_MUX_OK {
+            status = WebPMuxAssemble(mux, &mut assembled);
+        }
+        WebPMuxDelete(mux);
+
+        if status != WebPMuxError::WEBP_MUX_OK {
+            return Err(ImageError::EncodeError(format!("{:?}", status)));
+        }
+
+        let data = std::slice::from_raw_parts(assembled.bytes, assembled.size).to_vec();
+        WebPFree(assembled.bytes as *mut _);
+
+        Ok(data)
+    }
 }
 
 /// 파일이 이미 있으면 쓰지 않고 `false`를 돌려준다
