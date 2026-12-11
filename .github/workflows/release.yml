@@ -45,7 +45,7 @@ jobs:
     needs: prepare
     permissions:
       contents: read
-    uses: philipseo/actions/.github/workflows/reusable-rust-npm-package.yml@be96ee2c58e10a1423d40cca4503ed5637e6997f # feat/rust-npm-package
+    uses: philipseo/actions/.github/workflows/reusable-rust-npm-package.yml@8507248679e524bd2fd4806813b0996460d37b68 # feat/rust-npm-package
     with:
       name: image-converter
       smoke: |
@@ -73,7 +73,7 @@ jobs:
           path: ${{ runner.temp }}/package
 
       - name: Publish
-        uses: philipseo/actions/actions/npm-publish-once@be96ee2c58e10a1423d40cca4503ed5637e6997f # feat/rust-npm-package
+        uses: philipseo/actions/actions/npm-publish@8507248679e524bd2fd4806813b0996460d37b68 # feat/rust-npm-package
         with:
           tarball: ${{ runner.temp }}/package/${{ needs.build.outputs.tarball }}
 
@@ -152,7 +152,7 @@ jobs:
           fi
 
       - name: Announce release on Discord
-        uses: philipseo/actions/actions/discord-notify@be96ee2c58e10a1423d40cca4503ed5637e6997f # feat/rust-npm-package
+        uses: philipseo/actions/actions/discord-notify@8507248679e524bd2fd4806813b0996460d37b68 # feat/rust-npm-package
         with:
           bot-token: ${{ secrets.DISCORD_BOT_TOKEN }}
           channel-id: ${{ vars.DISCORD_CHANNEL_ID }}
