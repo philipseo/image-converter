@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.*"
+      - "package.json"
+      - "bin/image-converter.js"
+      - "tests/fixtures/**"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/release.yml"
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'release' || format('release-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: "@philipseo/image-converter"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check versions match
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          npm_version=$(node -p 'require("./package.json").version')
+          echo "Cargo.toml $cargo_version, package.json $npm_version"
+          [ "$cargo_version" = "$npm_version" ] || { echo "::error::Cargo.toml and package.json versions differ"; exit 1; }
+
+  build:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: philipseo/actions/.github/workflows/reusable-rust-npm-package.yml@42e9f9aa26ee330fbec201170e079e618d4e00ed # v0.5.0
+    with:
+      name: image-converter
+      smoke: |
+        dir=$(mktemp -d)
+        cp tests/fixtures/sample.jpg "$dir/"
+        "$BIN" -f webp "$dir/sample.jpg"
+        test -s "$dir/sample.webp"
+        "$BIN" -f png "$dir/sample.webp"
+        test -s "$dir/sample.png"
+
+  publish:
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ runner.temp }}/package
+
+      - name: Publish
+        uses: philipseo/actions/actions/npm-publish@42e9f9aa26ee330fbec201170e079e618d4e00ed # v0.5.0
+        with:
+          tarball: ${{ runner.temp }}/package/${{ needs.build.outputs.tarball }}
+
+  tag:
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: |
+          if ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha' 2> err.txt); then
+            read -r type sha <<< "$ref"
+            if [ "$type" = tag ]; then sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha); fi
+            [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::$TAG points to $sha, not $GITHUB_SHA"; exit 1; }
+            echo "$TAG already points to $GITHUB_SHA"
+          elif grep -q 'HTTP 404' err.txt; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" > /dev/null
+            echo "created $TAG at $GITHUB_SHA"
+          else
+            cat err.txt; exit 1
+          fi
+
+  verify:
+    needs: [build, tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ runner.temp }}/package
+
+      - name: Compare with the registry
+        shell: bash
+        env:
+          TARBALL: ${{ runner.temp }}/package/${{ needs.build.outputs.tarball }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          expected="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | base64 -w0)"
+          # 게시 직후에는 레지스트리 조회에 새 버전이 늦게 보일 수 있다
+          for _ in $(seq 10); do
+            actual=$(npm view "$PACKAGE@$VERSION" dist.integrity 2> /dev/null) && [ -n "$actual" ] && break
+            sleep 15
+          done
+          echo "tested   $expected"
+          echo "registry ${actual:-none}"
+          [ "$actual" = "$expected" ] || { echo "::error::the registry tarball differs from the tested one"; exit 1; }
+          out=$(npx -y "$PACKAGE@$VERSION" --version)
+          echo "$out"
+          grep -qwF -- "$VERSION" <<< "$out"
+
+  announce:
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "release $TAG exists"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+          fi
+
+      - name: Announce release on Discord
+        uses: philipseo/actions/actions/discord-notify@42e9f9aa26ee330fbec201170e079e618d4e00ed # v0.5.0
+        with:
+          bot-token: ${{ secrets.DISCORD_BOT_TOKEN }}
+          channel-id: ${{ vars.DISCORD_CHANNEL_ID }}
+          content: |
+            ## 📦 ${{ env.PACKAGE }} v${{ needs.build.outputs.version }} released
+            [npm](<https://www.npmjs.com/package/${{ env.PACKAGE }}/v/${{ needs.build.outputs.version }}>) · [Release notes](<${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ needs.build.outputs.version }}>)
