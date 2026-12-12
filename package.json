@@ -1,7 +1,7 @@
 {
   "name": "@philipseo/image-converter",
   "version": "0.1.0",
-  "description": "A tool to convert image files.",
+  "description": "Convert images between WebP, JPEG and PNG with one npx command on macOS, Linux and Windows",
   "author": "philipseo <hbnb7894@gmail.com>",
   "license": "MIT",
   "repository": {
@@ -14,7 +14,15 @@
   },
   "homepage": "https://github.com/philipseo/image-converter#readme",
   "keywords": [
-    "image-converter"
+    "image",
+    "image-converter",
+    "convert",
+    "webp",
+    "jpeg",
+    "jpg",
+    "png",
+    "cli",
+    "npx"
   ],
   "files": [
     "bin"
