@@ -2,7 +2,11 @@
 name = "image-converter"
 version = "0.1.0"
 edition = "2024"
-description = "A tool to convert image files."
+description = "Convert images between WebP, JPEG and PNG"
+license = "MIT"
+repository = "https://github.com/philipseo/image-converter"
+# npm으로만 배포하고 crates.io에는 올리지 않는다
+publish = false
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
