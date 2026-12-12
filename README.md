@@ -36,8 +36,9 @@ Without a path, it converts the images in the current directory. The run ends wi
 - Never overwrites a file. If the output exists, or two inputs would produce the same output (`a.jpg` and `a.png`), it skips the input and counts it as skipped.
 - With `-o` and `-r`, outputs keep the input's subfolders: `images/sub/a.jpg` becomes `converted/sub/a.webp`. With `-r`, it does not follow links to directories.
 - Rotates JPEG inputs by their EXIF orientation, so photos come out upright.
+- Fills transparent areas with white when converting to JPEG, which has no transparency.
 - Keeps the color profile (ICC) of JPEG and PNG inputs when it matches the output's colors. It does not copy the color profile of WebP inputs, or other metadata such as EXIF and XMP.
-- Exits with code 1 if any file fails.
+- Exits with code 1 if any file fails, and code 2 for invalid options.
 
 ### Quality
 
