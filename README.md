@@ -57,7 +57,7 @@ Node.js 18 or later on macOS (Apple silicon and Intel), Linux (x64 and arm64, in
 Commits run `rustfmt` on staged Rust files and block staged secrets with [gitleaks](https://github.com/gitleaks/gitleaks). Install [Lefthook](https://lefthook.dev) and gitleaks once per machine, then the hooks once per clone:
 
 ```bash
-npm install -g lefthook
+npm install -g lefthook@2.3.1
 brew install gitleaks
 lefthook install
 ```
