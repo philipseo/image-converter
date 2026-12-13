@@ -21,8 +21,7 @@
     "jpeg",
     "jpg",
     "png",
-    "cli",
-    "npx"
+    "cli"
   ],
   "files": [
     "bin"

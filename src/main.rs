@@ -1,12 +1,13 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits, Rgb, RgbImage};
 use libwebp_sys::{
     WEBP_MUX_ABI_VERSION, WebPData, WebPFree, WebPMuxAssemble, WebPMuxCreateInternal,
     WebPMuxDelete, WebPMuxError, WebPMuxSetChunk,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -16,11 +17,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use webp::Encoder;
 
-// 지원되는 포맷 상수 정의
-const SUPPORTED_FORMATS: [&str; 3] = ["webp", "jpg", "png"];
-
 // 큰 사진은 작업자마다 수백 MB를 써서, CPU가 많아도 기본 동시 작업 수는 4로 제한한다
 const DEFAULT_MAX_JOBS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    Webp,
+    #[value(alias = "jpeg")]
+    Jpg,
+    Png,
+}
+
+impl Format {
+    fn extension(self) -> &'static str {
+        match self {
+            Format::Webp => "webp",
+            Format::Jpg => "jpg",
+            Format::Png => "png",
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(author, version, about)]
@@ -37,9 +53,9 @@ struct Args {
     #[arg(short, long, value_name = "DIR")]
     out_dir: Option<PathBuf>,
 
-    /// Output format (webp, jpg, png). jpeg is accepted as jpg
-    #[arg(short, long, default_value = "webp")]
-    format: String,
+    /// Output format. jpeg is accepted as jpg
+    #[arg(short, long, value_enum, ignore_case = true, default_value = "webp")]
+    format: Format,
 
     /// Quality (0–100)
     #[arg(short, long, default_value_t = 80, value_parser = clap::value_parser!(u8).range(0..=100))]
@@ -54,49 +70,46 @@ struct Args {
     jobs: Option<u16>,
 }
 
-// 커스텀 에러 타입 정의
 type Result<T> = std::result::Result<T, ImageError>;
 
 #[derive(Debug)]
 enum ImageError {
-    IoError(io::Error),
-    ImageError(image::ImageError),
-    EncodeError(String),
-    UnsupportedFormat(String),
+    Io(io::Error),
+    Image(image::ImageError),
+    Encode(String),
 }
 
 impl From<io::Error> for ImageError {
     fn from(err: io::Error) -> Self {
-        ImageError::IoError(err)
+        ImageError::Io(err)
     }
 }
 
 impl From<image::ImageError> for ImageError {
     fn from(err: image::ImageError) -> Self {
-        ImageError::ImageError(err)
+        ImageError::Image(err)
     }
 }
 
 impl From<image::error::UnsupportedError> for ImageError {
     fn from(err: image::error::UnsupportedError) -> Self {
-        ImageError::ImageError(image::ImageError::Unsupported(err))
+        ImageError::Image(image::ImageError::Unsupported(err))
     }
 }
 
 impl std::fmt::Display for ImageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ImageError::IoError(e) => write!(f, "IO error: {}", e),
-            ImageError::ImageError(e) => write!(f, "Image error: {}", e),
-            ImageError::EncodeError(e) => write!(f, "Encode error: {}", e),
-            ImageError::UnsupportedFormat(format) => write!(f, "Unsupported format: {}", format),
+            ImageError::Io(e) => write!(f, "IO error: {}", e),
+            ImageError::Image(e) => write!(f, "Image error: {}", e),
+            ImageError::Encode(e) => write!(f, "Encode error: {}", e),
         }
     }
 }
 
 struct Job {
     source: PathBuf,
-    source_format: &'static str,
+    source_format: Format,
     output: PathBuf,
 }
 
@@ -119,19 +132,7 @@ fn main() -> ExitCode {
             }
         },
     };
-    let target_format = match args.format.to_lowercase().as_str() {
-        "jpeg" => "jpg".to_string(),
-        format => format.to_string(),
-    };
-
-    // 지원되지 않는 포맷 검사
-    if !SUPPORTED_FORMATS.contains(&target_format.as_str()) {
-        eprintln!(
-            "❌ Unsupported format: {}. Supported formats: {:?}",
-            target_format, SUPPORTED_FORMATS
-        );
-        return ExitCode::FAILURE;
-    }
+    let target_format = args.format;
 
     let summary = Summary::default();
     let mut sources = Vec::new();
@@ -153,7 +154,7 @@ fn main() -> ExitCode {
         );
         input.as_path()
     } else {
-        eprintln!("❌ Invalid path: {:?}", input);
+        eprintln!("❌ Invalid path: {}", input.display());
         return ExitCode::FAILURE;
     };
 
@@ -161,7 +162,7 @@ fn main() -> ExitCode {
         sources,
         root,
         args.out_dir.as_deref(),
-        &target_format,
+        target_format,
         &summary,
     );
     let workers = match args.jobs {
@@ -170,7 +171,7 @@ fn main() -> ExitCode {
             .map_or(1, |n| n.get())
             .min(DEFAULT_MAX_JOBS),
     };
-    run_jobs(&jobs, workers, &target_format, args.quality, &summary);
+    run_jobs(&jobs, workers, target_format, args.quality, &summary);
 
     let failed = summary.failed.load(Ordering::Relaxed);
     println!(
@@ -197,7 +198,7 @@ fn collect_files(
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("❌ Failed to read directory {:?}: {}", dir, e);
+            eprintln!("❌ Failed to read directory {}: {}", dir.display(), e);
             summary.failed.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -207,7 +208,7 @@ fn collect_files(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                eprintln!("❌ Failed to read an entry in {:?}: {}", dir, e);
+                eprintln!("❌ Failed to read an entry in {}: {}", dir.display(), e);
                 summary.failed.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -218,7 +219,7 @@ fn collect_files(
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(e) => {
-                eprintln!("❌ Failed to read file type of {:?}: {}", path, e);
+                eprintln!("❌ Failed to read file type of {}: {}", path.display(), e);
                 summary.failed.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -245,7 +246,7 @@ fn plan_jobs(
     mut sources: Vec<PathBuf>,
     root: &Path,
     out_dir: Option<&Path>,
-    target_format: &str,
+    target_format: Format,
     summary: &Summary,
 ) -> Vec<Job> {
     // 정렬해 두어야 결과 이름이 겹칠 때 어느 입력이 남는지가 실행마다 같다
@@ -267,7 +268,7 @@ fn plan_jobs(
 
         // 이미 폴더인 결과 경로는 쓸 수 없으니, 그 아래 다른 결과를 막지 않도록 예약하지 않는다
         if output.is_dir() {
-            println!("⏭️ Skipped (output exists): {:?}", output);
+            println!("⏭️ Skipped (output exists): {}", output.display());
             summary.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -283,8 +284,9 @@ fn plan_jobs(
 
         if let Some(first) = conflict {
             println!(
-                "⏭️ Skipped (output conflicts with {:?}): {:?}",
-                first, source
+                "⏭️ Skipped (output conflicts with {}): {}",
+                first.display(),
+                source.display()
             );
             summary.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -311,20 +313,25 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-fn source_format_of(path: &Path) -> Option<&'static str> {
+fn source_format_of(path: &Path) -> Option<Format> {
     let ext = path.extension()?.to_str()?.to_lowercase();
 
     match ext.as_str() {
-        "jpg" | "jpeg" => Some("jpg"),
-        "png" => Some("png"),
-        "webp" => Some("webp"),
+        "jpg" | "jpeg" => Some(Format::Jpg),
+        "png" => Some(Format::Png),
+        "webp" => Some(Format::Webp),
         _ => None,
     }
 }
 
-fn output_path(source: &Path, root: &Path, out_dir: Option<&Path>, target_format: &str) -> PathBuf {
+fn output_path(
+    source: &Path,
+    root: &Path,
+    out_dir: Option<&Path>,
+    target_format: Format,
+) -> PathBuf {
     let Some(out_dir) = out_dir else {
-        return source.with_extension(target_format);
+        return source.with_extension(target_format.extension());
     };
 
     let relative = match source.strip_prefix(root) {
@@ -332,10 +339,12 @@ fn output_path(source: &Path, root: &Path, out_dir: Option<&Path>, target_format
         Err(_) => Path::new(source.file_name().unwrap_or_default()),
     };
 
-    out_dir.join(relative).with_extension(target_format)
+    out_dir
+        .join(relative)
+        .with_extension(target_format.extension())
 }
 
-fn run_jobs(jobs: &[Job], workers: usize, target_format: &str, quality: u8, summary: &Summary) {
+fn run_jobs(jobs: &[Job], workers: usize, target_format: Format, quality: u8, summary: &Summary) {
     let workers = workers.min(jobs.len());
     let next = AtomicUsize::new(0);
 
@@ -353,22 +362,22 @@ fn run_jobs(jobs: &[Job], workers: usize, target_format: &str, quality: u8, summ
 fn record(job: &Job, result: Result<bool>, summary: &Summary) {
     match result {
         Ok(true) => {
-            println!("✅ Converted: {:?}", job.output);
+            println!("✅ Converted: {}", job.output.display());
             summary.converted.fetch_add(1, Ordering::Relaxed);
         }
         Ok(false) => {
-            println!("⏭️ Skipped (output exists): {:?}", job.output);
+            println!("⏭️ Skipped (output exists): {}", job.output.display());
             summary.skipped.fetch_add(1, Ordering::Relaxed);
         }
         Err(e) => {
-            eprintln!("❌ Failed to process {:?}: {}", job.source, e);
+            eprintln!("❌ Failed to process {}: {}", job.source.display(), e);
             summary.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 /// 결과 파일이 이미 있으면 변환하지 않고 `false`를 돌려준다
-fn convert(job: &Job, target_format: &str, quality: u8) -> Result<bool> {
+fn convert(job: &Job, target_format: Format, quality: u8) -> Result<bool> {
     // 다시 실행할 때 디코딩을 아끼려는 확인이고, 덮어쓰기는 `write_new_file`이 막는다
     if job.output.exists() {
         return Ok(false);
@@ -384,11 +393,11 @@ fn convert(job: &Job, target_format: &str, quality: u8) -> Result<bool> {
     write_new_file(&job.output, &data)
 }
 
-fn decode_image(path: &Path, source_format: &str) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+fn decode_image(path: &Path, source_format: Format) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     let mut decoder = ImageReader::open(path)?.into_decoder()?;
 
     // webp 디코더는 메타데이터 청크를 파일 길이와 대조하지 않고 선언된 크기(최대 4 GiB)만큼 먼저 할당한다
-    let reads_metadata = source_format != "webp";
+    let reads_metadata = source_format != Format::Webp;
     let (orientation, icc_profile) = if reads_metadata {
         (decoder.orientation()?, decoder.icc_profile()?)
     } else {
@@ -409,32 +418,44 @@ fn decode_image(path: &Path, source_format: &str) -> Result<(DynamicImage, Optio
 fn encode_to_bytes(
     img: &DynamicImage,
     icc_profile: Option<Vec<u8>>,
-    format: &str,
+    format: Format,
     quality: u8,
 ) -> Result<Vec<u8>> {
     let mut data = Vec::new();
 
     match format {
-        "webp" => {
-            let rgba = img.to_rgba8();
-            let encoder = Encoder::from_rgba(&rgba, rgba.width(), rgba.height());
-            let webp_data = encoder
-                .encode_simple(false, quality as f32)
-                .map_err(|e| ImageError::EncodeError(format!("{:?}", e)))?;
+        Format::Webp => {
+            let encoded = if img.color().has_alpha() {
+                let rgba = img.to_rgba8();
+                Encoder::from_rgba(&rgba, rgba.width(), rgba.height())
+                    .encode_simple(false, quality as f32)
+            } else {
+                // 투명도가 없으면 RGB 그대로 넘겨, JPEG 입력처럼 이미 RGB인 이미지는 복사하지 않는다
+                let rgb = img
+                    .as_rgb8()
+                    .map_or_else(|| Cow::Owned(img.to_rgb8()), Cow::Borrowed);
+                Encoder::from_rgb(&rgb, rgb.width(), rgb.height())
+                    .encode_simple(false, quality as f32)
+            };
+            let webp_data = encoded.map_err(|e| ImageError::Encode(format!("{:?}", e)))?;
 
             match matching_icc_profile(icc_profile, b"RGB ") {
                 Some(icc_profile) => data = attach_webp_icc_profile(&webp_data, &icc_profile)?,
                 None => data.extend_from_slice(&webp_data),
             }
         }
-        "jpg" => {
+        Format::Jpg => {
             let mut encoder = JpegEncoder::new_with_quality(&mut data, quality);
             if let Some(icc_profile) = matching_icc_profile(icc_profile, b"RGB ") {
                 encoder.set_icc_profile(icc_profile)?;
             }
-            encoder.encode_image(img)?;
+            if img.color().has_alpha() {
+                encoder.encode_image(&flatten_on_white(img))?;
+            } else {
+                encoder.encode_image(img)?;
+            }
         }
-        "png" => {
+        Format::Png => {
             let compression = match quality {
                 0..=30 => CompressionType::Fast,
                 31..=80 => CompressionType::Default,
@@ -457,10 +478,22 @@ fn encode_to_bytes(
                 img.color().into(),
             )?;
         }
-        _ => return Err(ImageError::UnsupportedFormat(format.to_string())),
     }
 
     Ok(data)
+}
+
+// JPEG에는 투명도가 없어, 알파만 떼면 투명한 부분이 그 아래 색(대개 검정)으로 나온다
+fn flatten_on_white(img: &DynamicImage) -> DynamicImage {
+    let rgba = img.to_rgba8();
+    let blend = |c: u8, a: u8| {
+        ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a)) + 127) / 255) as u8
+    };
+    let rgb = RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        Rgb([blend(r, a), blend(g, a), blend(b, a)])
+    });
+    DynamicImage::ImageRgb8(rgb)
 }
 
 // CMYK JPEG는 픽셀이 RGB로 디코딩돼도 CMYK 프로필이 남아, 그대로 붙이면 뷰어가 색을 잘못 해석한다
@@ -489,7 +522,7 @@ fn attach_webp_icc_profile(webp_data: &[u8], icc_profile: &[u8]) -> Result<Vec<u
     unsafe {
         let mux = WebPMuxCreateInternal(&image, 0, WEBP_MUX_ABI_VERSION as _);
         if mux.is_null() {
-            return Err(ImageError::EncodeError("WebPMuxCreate failed".to_string()));
+            return Err(ImageError::Encode("WebPMuxCreate failed".to_string()));
         }
 
         let mut status = WebPMuxSetChunk(mux, c"ICCP".as_ptr(), &icc, 0);
@@ -499,7 +532,7 @@ fn attach_webp_icc_profile(webp_data: &[u8], icc_profile: &[u8]) -> Result<Vec<u
         WebPMuxDelete(mux);
 
         if status != WebPMuxError::WEBP_MUX_OK {
-            return Err(ImageError::EncodeError(format!("{:?}", status)));
+            return Err(ImageError::Encode(format!("{:?}", status)));
         }
 
         let data = std::slice::from_raw_parts(assembled.bytes, assembled.size).to_vec();
