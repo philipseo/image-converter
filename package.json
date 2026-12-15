@@ -1,6 +1,6 @@
 {
   "name": "@philipseo/image-converter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Convert images between WebP, JPEG and PNG with one npx command on macOS, Linux and Windows",
   "author": "philipseo <hbnb7894@gmail.com>",
   "license": "MIT",
