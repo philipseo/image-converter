@@ -1,60 +1,62 @@
 # Image Converter
 
-Convert images between WebP, JPEG and PNG from the command line. It runs with one `npx` command on macOS, Linux and Windows.
+[한국어](README.md) | [English](README.en.md)
 
-## Usage
+명령줄에서 이미지를 WebP, JPEG, PNG 사이로 바꿉니다. macOS, Linux, Windows에서 `npx` 명령 한 줄로 실행됩니다.
+
+## 쓰는 법
 
 ```bash
-# Convert every image in ./images to WebP, next to each input
+# ./images 안의 이미지를 모두 WebP로 바꿔 각 원본 옆에 저장
 npx @philipseo/image-converter ./images
 
-# Convert one file to JPEG at quality 90
+# 파일 하나를 품질 90의 JPEG로 바꾸기
 npx @philipseo/image-converter ./cat.png -f jpg -q 90
 
-# Convert a folder tree into ./converted, keeping subfolders
+# 하위 폴더까지 바꿔 ./converted에 폴더 구조 그대로 저장
 npx @philipseo/image-converter ./images -r -o ./converted
 ```
 
-Without a path, it converts the images in the current directory. The run ends with a summary such as `Done: 12 converted, 1 skipped, 0 failed`.
+경로를 주지 않으면 현재 디렉터리의 이미지를 바꿉니다. 실행은 `Done: 12 converted, 1 skipped, 0 failed` 같은 요약으로 끝납니다.
 
-## Options
+## 옵션
 
-| Option            | Description                                                                 | Example                         |
-| ----------------- | --------------------------------------------------------------------------- | ------------------------------- |
-| `-f, --format`    | Output format: `webp`, `jpg` or `png`; `jpeg` means `jpg` (default: `webp`) | `-f png`                        |
-| `-q, --quality`   | 0–100 (default: `80`), see [Quality](#quality)                              | `-q 90`                         |
-| `-o, --out-dir`   | Write outputs to this directory (default: next to each input)               | `-o ./converted`                |
-| `-r, --recursive` | Also convert images in subdirectories                                       | `-r`                            |
-| `-j, --jobs`      | Number of images to convert at once (default: number of CPUs, up to 4)      | `-j 2`                          |
-| `-p, --path`      | Same as the positional path                                                 | `-p ./images` or `-p ./cat.jpg` |
-| `-h, --help`      | Show usage information                                                      |                                 |
-| `-V, --version`   | Show the version                                                            |                                 |
+| 옵션              | 설명                                                                       | 예시                              |
+| ----------------- | -------------------------------------------------------------------------- | --------------------------------- |
+| `-f, --format`    | 출력 형식: `webp`, `jpg`, `png`. `jpeg`는 `jpg`와 같습니다(기본값: `webp`) | `-f png`                          |
+| `-q, --quality`   | 0–100(기본값: `80`). [품질](#품질) 참고                                    | `-q 90`                           |
+| `-o, --out-dir`   | 결과를 이 디렉터리에 저장(기본값: 각 원본 옆)                              | `-o ./converted`                  |
+| `-r, --recursive` | 하위 디렉터리의 이미지도 바꾸기                                            | `-r`                              |
+| `-j, --jobs`      | 한 번에 바꿀 이미지 수(기본값: CPU 수, 최대 4)                             | `-j 2`                            |
+| `-p, --path`      | 위치 인자로 주는 경로와 같음                                               | `-p ./images` 또는 `-p ./cat.jpg` |
+| `-h, --help`      | 사용법 보기                                                                |                                   |
+| `-V, --version`   | 버전 보기                                                                  |                                   |
 
-## What it does
+## 하는 일
 
-- Reads `.jpg`, `.jpeg`, `.png` and `.webp` files, by extension. Files already in the output format are left alone.
-- Never overwrites a file. If the output exists, or two inputs would produce the same output (`a.jpg` and `a.png`), it skips the input and counts it as skipped.
-- With `-o` and `-r`, outputs keep the input's subfolders: `images/sub/a.jpg` becomes `converted/sub/a.webp`. With `-r`, it does not follow links to directories.
-- Rotates JPEG inputs by their EXIF orientation, so photos come out upright.
-- Fills transparent areas with white when converting to JPEG, which has no transparency.
-- Keeps the color profile (ICC) of JPEG and PNG inputs when it matches the output's colors. It does not copy the color profile of WebP inputs, or other metadata such as EXIF and XMP.
-- Exits with code 1 if any file fails, and code 2 for invalid options.
+- 확장자로 `.jpg`, `.jpeg`, `.png`, `.webp` 파일을 읽습니다. 이미 출력 형식인 파일은 그대로 둡니다.
+- 파일을 덮어쓰지 않습니다. 결과 파일이 이미 있거나, 두 원본이 같은 결과 파일을 만들게 되면(`a.jpg`와 `a.png`) 그 원본을 건너뛰고 건너뜀으로 셉니다.
+- `-o`와 `-r`을 함께 쓰면 결과도 원본의 하위 폴더 구조를 따릅니다. `images/sub/a.jpg`는 `converted/sub/a.webp`가 됩니다. `-r`은 디렉터리를 가리키는 링크를 따라가지 않습니다.
+- JPEG 원본은 EXIF 방향 정보대로 돌려서, 사진이 바로 선 채로 나옵니다.
+- 투명도가 없는 JPEG로 바꿀 때는 투명한 부분을 흰색으로 채웁니다.
+- JPEG·PNG 원본의 색 프로필(ICC)은 출력 색과 맞을 때 유지합니다. WebP 원본의 색 프로필과 EXIF·XMP 같은 다른 메타데이터는 옮기지 않습니다.
+- 파일 하나라도 실패하면 종료 코드 1, 옵션이 잘못되면 종료 코드 2로 끝납니다.
 
-### Quality
+### 품질
 
-| Output | What `-q` sets                                                                 |
-| ------ | ------------------------------------------------------------------------------ |
-| WebP   | Lossy quality. Higher is better and larger.                                    |
-| JPEG   | Quality. Higher is better and larger.                                          |
-| PNG    | Compression effort, always lossless: 0–30 fast, 31–80 default, 81–100 smallest |
+| 출력 | `-q`가 정하는 것                                                        |
+| ---- | ----------------------------------------------------------------------- |
+| WebP | 손실 압축 품질. 높을수록 화질이 좋고 파일이 큽니다.                     |
+| JPEG | 품질. 높을수록 화질이 좋고 파일이 큽니다.                               |
+| PNG  | 압축 강도. 항상 무손실입니다: 0–30 빠르게, 31–80 기본, 81–100 가장 작게 |
 
-## Supported platforms
+## 지원 환경
 
-Node.js 22 or later on macOS (Apple silicon and Intel), Linux (x64 and arm64, including Alpine) and Windows (x64). The npm package contains a binary for each of them. 0.1.0 accepts Node.js 18 or later.
+macOS(Apple silicon·Intel), Linux(x64·arm64, Alpine 포함), Windows(x64)의 Node.js 22 이상에서 실행됩니다. npm 패키지에 환경마다 실행 파일이 들어 있습니다. 0.1.0은 Node.js 18 이상에서도 설치됩니다.
 
-## Development
+## 개발
 
-Commits run `rustfmt` on staged Rust files and block staged secrets with [gitleaks](https://github.com/gitleaks/gitleaks). Install [Lefthook](https://lefthook.dev) and gitleaks once per machine, then the hooks once per clone:
+커밋할 때 스테이징한 Rust 파일에 `rustfmt`를 돌리고, 스테이징한 비밀값은 [gitleaks](https://github.com/gitleaks/gitleaks)로 막습니다. [Lefthook](https://lefthook.dev)과 gitleaks는 컴퓨터마다 한 번, 훅은 clone마다 한 번 설치합니다.
 
 ```bash
 npm install -g lefthook@2.3.1
@@ -62,12 +64,12 @@ brew install gitleaks
 lefthook install
 ```
 
-## Release
+## 릴리스
 
-1. In a pull request, set the new version in `Cargo.toml` and `package.json` and run `cargo check` to update `Cargo.lock`.
-2. After merging it, run the **Release** workflow on `main` (`gh workflow run release.yml --ref main`). It builds and tests every platform, publishes to npm, then creates the `v<version>` tag and the GitHub release.
-3. If a step fails, re-run the failed jobs of the same run. A re-run skips publishing when npm already has the version from the same commit. To release a different commit, bump the version again.
+1. PR에서 `Cargo.toml`과 `package.json`의 버전을 새 버전으로 바꾸고 `cargo check`를 실행해 `Cargo.lock`을 갱신합니다.
+2. merge한 뒤 `main`에서 **Release** workflow를 실행합니다(`gh workflow run release.yml --ref main`). 모든 환경용으로 빌드·시험하고, npm에 게시한 다음, `v<version>` 태그와 GitHub 릴리스를 만듭니다.
+3. 중간 단계가 실패하면 같은 실행에서 실패한 job만 다시 돌립니다. 같은 커밋의 버전이 npm에 이미 있으면 다시 돌린 실행은 게시를 건너뜁니다. 다른 커밋을 릴리스하려면 버전을 다시 올립니다.
 
-## License
+## 라이선스
 
 [MIT](LICENSE)
