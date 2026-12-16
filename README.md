@@ -2,7 +2,7 @@
 
 [한국어](README.md) | [English](README.en.md)
 
-명령줄에서 이미지를 WebP, JPEG, PNG 사이로 바꿉니다. macOS, Linux, Windows에서 `npx` 명령 한 줄로 실행됩니다.
+명령줄에서 이미지를 WebP, JPEG, PNG 형식 사이에서 변환합니다. macOS, Linux, Windows에서 `npx` 명령 한 줄로 실행됩니다.
 
 ## 쓰는 법
 
@@ -13,7 +13,7 @@ npx @philipseo/image-converter ./images
 # 파일 하나를 품질 90의 JPEG로 바꾸기
 npx @philipseo/image-converter ./cat.png -f jpg -q 90
 
-# 하위 폴더까지 바꿔 ./converted에 폴더 구조 그대로 저장
+# 하위 폴더의 이미지까지 바꿔 ./converted에 폴더 구조 그대로 저장
 npx @philipseo/image-converter ./images -r -o ./converted
 ```
 
@@ -35,7 +35,7 @@ npx @philipseo/image-converter ./images -r -o ./converted
 ## 하는 일
 
 - 확장자로 `.jpg`, `.jpeg`, `.png`, `.webp` 파일을 읽습니다. 이미 출력 형식인 파일은 그대로 둡니다.
-- 파일을 덮어쓰지 않습니다. 결과 파일이 이미 있거나, 두 원본이 같은 결과 파일을 만들게 되면(`a.jpg`와 `a.png`) 그 원본을 건너뛰고 건너뜀으로 셉니다.
+- 파일을 덮어쓰지 않습니다. 결과 파일이 이미 있으면 그 원본을 건너뜁니다. 두 원본이 같은 결과 파일을 만들게 되면(`a.jpg`와 `a.png`) 경로 이름 순으로 앞선 것만 바꾸고 나머지는 건너뜁니다. 건너뛴 원본은 건너뜀으로 셉니다.
 - `-o`와 `-r`을 함께 쓰면 결과도 원본의 하위 폴더 구조를 따릅니다. `images/sub/a.jpg`는 `converted/sub/a.webp`가 됩니다. `-r`은 디렉터리를 가리키는 링크를 따라가지 않습니다.
 - JPEG 원본은 EXIF 방향 정보대로 돌려서, 사진이 바로 선 채로 나옵니다.
 - 투명도가 없는 JPEG로 바꿀 때는 투명한 부분을 흰색으로 채웁니다.
