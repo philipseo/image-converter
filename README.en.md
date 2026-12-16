@@ -35,7 +35,7 @@ Without a path, it converts the images in the current directory. The run ends wi
 ## What it does
 
 - Reads `.jpg`, `.jpeg`, `.png` and `.webp` files, by extension. Files already in the output format are left alone.
-- Never overwrites a file. If the output exists, or two inputs would produce the same output (`a.jpg` and `a.png`), it skips the input and counts it as skipped.
+- Never overwrites a file. If the output exists, it skips the input. If two inputs would produce the same output (`a.jpg` and `a.png`), it converts the first by path order and skips the others. Skipped inputs are counted as skipped.
 - With `-o` and `-r`, outputs keep the input's subfolders: `images/sub/a.jpg` becomes `converted/sub/a.webp`. With `-r`, it does not follow links to directories.
 - Rotates JPEG inputs by their EXIF orientation, so photos come out upright.
 - Fills transparent areas with white when converting to JPEG, which has no transparency.
