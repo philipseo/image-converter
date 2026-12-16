@@ -50,7 +50,7 @@ Without a path, it converts the images in the current directory. The run ends wi
 
 ## Supported platforms
 
-Node.js 22 or later on macOS (Apple silicon and Intel), Linux (x64 and arm64, including Alpine) and Windows (x64). The npm package contains a binary for each of them.
+Node.js 22 or later on macOS (Apple silicon and Intel), Linux (x64 and arm64, including Alpine) and Windows (x64). The npm package contains a binary for each of them. 0.1.0 accepts Node.js 18 or later.
 
 ## Development
 
